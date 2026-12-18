@@ -1,3 +1,4 @@
+# check=skip=InvalidDefaultArgInFrom
 ARG BUILD_FROM
 FROM $BUILD_FROM
 
