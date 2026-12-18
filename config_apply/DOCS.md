@@ -1,4 +1,4 @@
-# HA Config Apply — add-on
+# HA Config Apply: add-on
 
 Past je GitHub-gehoste Home Assistant-config toe wanneer je op een knop drukt.
 
@@ -30,7 +30,7 @@ De status van de laatste actie komt in een tekstveld.
 - Apply maakt vooraf een snapshot (rollback). Export-naar-branch is reviewbaar
   via een PR.
 
-> **Let op — token-rechten:** alleen *apply* volstaat met een **alleen-lezen**
+> **Let op: token-rechten:** alleen *apply* volstaat met een **alleen-lezen**
 > GitHub-token. De **export**-knoppen hebben een **read-write** token nodig
 > (Contents: Read and write, en Pull requests: Read and write voor de PR-variant),
 > gescoped op alleen deze ene repo.
@@ -48,6 +48,7 @@ De status van de laatste actie komt in een tekstveld.
 | `status_entity` | tekstveld voor de status |
 | `apply_scope` | `changed` (alleen nieuwe wijzigingen) of `all` |
 | `git_name` / `git_email` | commit-identiteit voor export |
+| `notify_service` | optioneel: bijv. `notify.mobile_app_xxx` of `persistent_notification.create`; krijgt het resultaat, de korte commit-sha en het aantal unmanaged items (leeg = uit, standaard uit) |
 
 ## Benodigde helpers in HA
 
@@ -115,3 +116,33 @@ Eenmalige setup (naast het updaten van de add-on):
 zonder herstart. Een `light:`-platform-groep wordt pas na een volledige
 HA-herstart opgepikt.
 
+## Robuustheid (vanaf v0.4.0)
+
+- **Wachtrij en slot:** knop-drukken komen in een wachtrij en worden door precies
+  een worker verwerkt. Apply en export draaien nooit tegelijk. De verbinding met
+  HA blijft tijdens een lange run gewoon bediend. Drukt je nogmaals op dezelfde
+  knop terwijl die actie loopt of al in de wachtrij staat, dan wordt de druk
+  genegeerd en toont de status "Bezig, druk genegeerd". Een andere actie wordt
+  achter het lopende werk in de wachtrij gezet.
+- **Automatische rollback:** faalt apply of de --verify-stap erna, dan roept de
+  add-on pply_ha.py --rollback-last aan als het script in de config-repo dat
+  ondersteunt (gecontroleerd via --help). De status vermeldt of de rollback is
+  uitgevoerd, niet beschikbaar was, of mislukte. In dat geval wordt
+  /data/last_sha **niet** bijgewerkt, zodat de volgende apply opnieuw probeert.
+- **Notificaties:** met 
+otify_service ingesteld volgt naast het statusveld ook
+  een melding. Als pply_ha.py regels print die met UNMANAGED: beginnen, telt
+  de add-on die (een getal in de regel telt mee, anders telt de regel als 1).
+- **Token-hygiene:** het GitHub-token staat niet meer in de remote-URL en dus niet
+  in /data/repo/.git/config. Git krijgt het via een tijdelijk GIT_ASKPASS-script
+  (mode 700) dat het token uit de omgeving leest; GIT_TERMINAL_PROMPT=0 staat
+  aan. Een oude URL met token wordt bij de volgende run opgeschoond. Het token
+  wordt uit logs en foutmeldingen gefilterd.
+- **Backups:** na elke run blijven in /data/repo/backups de 5 nieuwste per
+  itemnaam over. Bestanden of mappen met de vorm <naam>-<jjjjmmdd>-<uumm...>
+  worden gegroepeerd; alles wat daar niet op past blijft ongemoeid.
+- **Export naar main** is ongewijzigd: een bewuste handmatige actie.
+
+## Ontwikkelen
+
+pip install -r requirements-dev.txt, dan uff check . en pytest.

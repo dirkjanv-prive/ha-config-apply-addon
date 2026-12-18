@@ -1,5 +1,5 @@
 name: HA Config Apply
-version: "0.3.0"
+version: "0.4.0"
 slug: config_apply
 description: >-
   Past de GitHub-gehoste Home Assistant-config toe op een knop (apply), en kan de
@@ -33,6 +33,7 @@ options:
   apply_scope: "changed"
   git_name: "HA Config Apply"
   git_email: ""
+  notify_service: ""
 schema:
   github_repo: str
   github_ref: str
@@ -44,3 +45,4 @@ schema:
   apply_scope: "list(changed|all)"
   git_name: str?
   git_email: str?
+  notify_service: str?
