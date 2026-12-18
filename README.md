@@ -19,4 +19,6 @@ Instellingen → Add-ons → Add-on Store → ⋮ → Repositories → voeg toe:
 https://github.com/dirkjanv-prive/ha-config-apply-addon
 ```
 
+Nieuw in v0.4.0: wachtrij met een worker, automatische rollback, optionele notificaties,\ntoken via GIT_ASKPASS en opschonen van backups. Zie [CHANGELOG.md](./CHANGELOG.md).
+
 Zie [config_apply/DOCS.md](./config_apply/DOCS.md) voor de volledige uitleg.
