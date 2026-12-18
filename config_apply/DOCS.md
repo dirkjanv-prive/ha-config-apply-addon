@@ -124,16 +124,19 @@ HA-herstart opgepikt.
   knop terwijl die actie loopt of al in de wachtrij staat, dan wordt de druk
   genegeerd en toont de status "Bezig, druk genegeerd". Een andere actie wordt
   achter het lopende werk in de wachtrij gezet.
-- **Automatische rollback:** faalt apply of de --verify-stap erna, dan roept de
-  add-on pply_ha.py --rollback-last aan als het script in de config-repo dat
-  ondersteunt (gecontroleerd via --help). De status vermeldt of de rollback is
-  uitgevoerd, niet beschikbaar was, of mislukte. In dat geval wordt
-  /data/last_sha **niet** bijgewerkt, zodat de volgende apply opnieuw probeert.
-- **Notificaties:** met 
-otify_service ingesteld volgt naast het statusveld ook
-  een melding. Als pply_ha.py regels print die met UNMANAGED: beginnen, telt
-  de add-on die (een getal in de regel telt mee, anders telt de regel als 1).
-- **Token-hygiene:** het GitHub-token staat niet meer in de remote-URL en dus niet
+- **Automatische rollback:** de add-on leest `apply_ha.py --help` en gebruikt wat
+  het script biedt. Met `--rollback-on-mismatch` verifieert en herstelt het script
+  zelf; de add-on herstelt dan niet nog eens. Zonder die vlag roept de add-on na
+  een mislukte verify `--rollback-last` aan, maar alleen als deze run echt
+  wijzigingen verwerkte (anders zou een oud run-log worden teruggedraaid). Na een
+  halverwege gecrashte apply wordt bewust niet teruggedraaid. De status vermeldt
+  of de rollback is uitgevoerd, niet beschikbaar was, overgeslagen of mislukte.
+  In al die gevallen wordt `/data/last_sha` **niet** bijgewerkt.
+- **Notificaties en unmanaged:** na een geslaagde apply draait de add-on
+  `apply_ha.py --report-unmanaged` (alleen lezen) en leest de regel
+  `UNMANAGED_COUNT=N`. Oudere scripts met `UNMANAGED:`-regels worden nog herkend.
+  Met `notify_service` ingesteld volgt naast het statusveld ook een melding met
+  resultaat, korte sha en dat aantal.- **Token-hygiene:** het GitHub-token staat niet meer in de remote-URL en dus niet
   in /data/repo/.git/config. Git krijgt het via een tijdelijk GIT_ASKPASS-script
   (mode 700) dat het token uit de omgeving leest; GIT_TERMINAL_PROMPT=0 staat
   aan. Een oude URL met token wordt bij de volgende run opgeschoond. Het token

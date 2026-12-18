@@ -327,10 +327,15 @@ def run_script(name: str, *args: str):
 
 
 def parse_unmanaged(output: str) -> int:
-    """Count unmanaged items from lines starting with 'UNMANAGED:'.
+    """Count unmanaged items in script output.
 
-    'UNMANAGED: 3 items' counts 3; a line without a number counts as 1.
+    Preferred: the last 'UNMANAGED_COUNT=N' line (apply_ha.py --report-unmanaged).
+    Fallback: lines starting with 'UNMANAGED:' ('UNMANAGED: 3 items' counts 3,
+    a line without a number counts as 1).
     """
+    counts = re.findall(r"^UNMANAGED_COUNT=(\d+)", output or "", re.MULTILINE)
+    if counts:
+        return int(counts[-1])
     total = 0
     for line in (output or "").splitlines():
         if line.startswith("UNMANAGED:"):
@@ -339,17 +344,47 @@ def parse_unmanaged(output: str) -> int:
     return total
 
 
+def script_help() -> str:
+    """Help text of the repo's apply_ha.py, used to detect supported flags."""
+    try:
+        h = run_script("apply_ha.py", "--help")
+        return (h.stdout or "") + (h.stderr or "")
+    except Exception as e:
+        log(f"could not read apply_ha.py --help: {e}")
+        return ""
+
+
+def report_unmanaged(help_text: str, fallback_output: str = "") -> int:
+    """Run `apply_ha.py --report-unmanaged` (read only) and return the count."""
+    if "--report-unmanaged" not in help_text:
+        return parse_unmanaged(fallback_output)
+    try:
+        r = run_script("apply_ha.py", "--report-unmanaged")
+        log(r.stdout)
+        if r.returncode == 0:
+            return parse_unmanaged(r.stdout)
+        log(f"report-unmanaged failed: {last_line(r.stderr or r.stdout)}")
+    except Exception as e:
+        log(f"report-unmanaged error: {e}")
+    return parse_unmanaged(fallback_output)
+
+
 # ---- rollback --------------------------------------------------------------
 ROLLBACK_OK = "ok"
 ROLLBACK_UNSUPPORTED = "unsupported"
 ROLLBACK_FAILED = "failed"
+ROLLBACK_SKIPPED = "skipped"
+
+_PROCESSED_RE = re.compile(r"Processed [1-9]\d* change")
+_ROLLBACK_DONE_RE = re.compile(r"Rollback done \((\d+) failure")
 
 
-def rollback_last() -> str:
+def rollback_last(help_text: str | None = None) -> str:
     """Run `apply_ha.py --rollback-last` if the repo script supports it."""
     try:
-        h = run_script("apply_ha.py", "--help")
-        if "--rollback-last" not in (h.stdout or "") + (h.stderr or ""):
+        if help_text is None:
+            help_text = script_help()
+        if "--rollback-last" not in help_text:
             log("rollback not supported by repo script")
             return ROLLBACK_UNSUPPORTED
         r = run_script("apply_ha.py", "--rollback-last")
@@ -367,8 +402,8 @@ ROLLBACK_TEXT = {
     ROLLBACK_OK: "rollback uitgevoerd",
     ROLLBACK_UNSUPPORTED: "rollback niet beschikbaar",
     ROLLBACK_FAILED: "rollback MISLUKT",
+    ROLLBACK_SKIPPED: "rollback overgeslagen (geen run-log van deze run)",
 }
-
 
 # ---- backups hygiene -------------------------------------------------------
 # Items look like "<name>-<timestamp>[.ext]" (e.g. dashboard-20261218-101500.json).
@@ -426,29 +461,51 @@ def run_export() -> None:
 def do_apply() -> None:
     sha = ""
     unmanaged = 0
+    rb = None
     try:
         set_status(f"Bezig met toepassen... ({now()})")
         ensure_clone()
         sha = clean_main()
         c = cfg()
         last = c.sha_file.read_text().strip() if c.sha_file.exists() else ""
-        if c.scope == "changed" and last:
-            args = ["--changed-since", last]
-        else:
-            args = ["--all"]
+        help_text = script_help()
+        on_mismatch = "--rollback-on-mismatch" in help_text
+        args = ["--changed-since", last] if c.scope == "changed" and last else ["--all"]
+        if on_mismatch:
+            args.append("--rollback-on-mismatch")
         try:
             r = run_script("apply_ha.py", *args)
             log(r.stdout)
-            unmanaged = parse_unmanaged(r.stdout)
+            out = r.stdout or ""
             if r.returncode != 0:
-                raise ApplyError(last_line(r.stdout or r.stderr))
+                done = _ROLLBACK_DONE_RE.search(out)
+                if done:  # the script rolled back by itself
+                    rb = ROLLBACK_OK if done.group(1) == "0" else ROLLBACK_FAILED
+                elif _PROCESSED_RE.search(out):
+                    rb = rollback_last(help_text)
+                else:
+                    # run-log may be stale (apply died midway or nothing was
+                    # processed): --rollback-last would undo the previous run.
+                    rb = ROLLBACK_SKIPPED
+                raise ApplyError(last_line(out or r.stderr))
+            processed = bool(_PROCESSED_RE.search(out))
             v = run_script("apply_ha.py", "--verify")
             log(v.stdout)
             if v.returncode != 0:
+                if on_mismatch:
+                    # applied items were already verified by the script; the
+                    # mismatch is elsewhere, so this run is not undone.
+                    rb = ROLLBACK_SKIPPED
+                elif processed:
+                    rb = rollback_last(help_text)
+                else:
+                    rb = ROLLBACK_SKIPPED
                 raise ApplyError("verify vond een afwijking")
+            unmanaged = report_unmanaged(help_text, out)
         except ApplyError:
             raise
         except (OSError, subprocess.SubprocessError) as e:
+            rb = ROLLBACK_SKIPPED
             raise ApplyError(f"script niet uitvoerbaar: {e}")
         c.sha_file.write_text(sha)
         text = f"Toegepast OK - {sha[:7]}"
@@ -456,16 +513,15 @@ def do_apply() -> None:
             text += f", {unmanaged} unmanaged"
         report(f"{text} ({now()})", sha, unmanaged)
     except ApplyError as e:
-        rb = rollback_last()
         # last_sha is intentionally left untouched so the next apply retries.
-        report(f"FOUT (apply), {ROLLBACK_TEXT[rb]}: {e} ({now()})", sha, unmanaged)
+        report(f"FOUT (apply), {ROLLBACK_TEXT[rb or ROLLBACK_UNSUPPORTED]}: {e} ({now()})",
+               sha, unmanaged)
         log(f"apply failed: {e}; rollback={rb}")
     except Exception as e:
         report(f"FOUT (apply): {e} ({now()})", sha, unmanaged)
         log(f"apply failed: {e}")
     finally:
         prune_backups()
-
 
 def do_export_main() -> None:
     # Deliberate human-only action: commits straight to the configured ref.

@@ -131,12 +131,6 @@ def test_ensure_clone_fresh_clones_with_clean_url(tmp_path, settings, monkeypatc
 
 
 # ---- unmanaged / pruning ---------------------------------------------------
-def test_parse_unmanaged():
-    out = "ok\nUNMANAGED: 3 items\nUNMANAGED: foo\n x UNMANAGED: 9\n"
-    assert run.parse_unmanaged(out) == 4
-    assert run.parse_unmanaged("") == 0
-
-
 def test_prune_backups_keeps_newest_five(settings):
     b = settings.repo_dir / "backups"
     b.mkdir()
@@ -160,41 +154,84 @@ def test_prune_backups_missing_dir(settings):
 
 
 # ---- rollback --------------------------------------------------------------
-def script_runner(responses):
-    calls = []
-
-    def fake(name, *args):
-        calls.append((name, args))
-        return responses(name, args)
-
-    return fake, calls
+HELP_FULL = ("usage: apply_ha.py [--all] [--verify] [--report-unmanaged] "
+             "[--rollback-last] [--rollback-on-mismatch]")
+HELP_OLD = "usage: apply_ha.py [--all] [--changed-since X] [--verify]"
 
 
-def test_rollback_unsupported(settings, monkeypatch):
-    fake, calls = script_runner(lambda n, a: cp(0, "usage: --all --verify"))
+class FakeScript:
+    """Fake apply_ha.py: maps an arg tuple (or '*') to a CompletedProcess."""
+
+    def __init__(self, help_text=HELP_FULL, **responses):
+        self.help_text = help_text
+        self.responses = responses
+        self.calls = []
+
+    def __call__(self, name, *args):
+        self.calls.append(args)
+        if args == ("--help",):
+            return cp(0, self.help_text)
+        for key, resp in self.responses.items():
+            flag = "--" + key.replace("_", "-")
+            if flag in args:
+                if isinstance(resp, Exception):
+                    raise resp
+                return resp
+        return cp(0, "")
+
+    def flags(self):
+        return [a for call in self.calls for a in call]
+
+
+def install(monkeypatch, **kw):
+    fake = FakeScript(**kw)
     monkeypatch.setattr(run, "run_script", fake)
+    return fake
+
+
+# ---- rollback --------------------------------------------------------------
+def test_rollback_unsupported(settings, monkeypatch):
+    fake = install(monkeypatch, help_text=HELP_OLD)
     assert run.rollback_last() == run.ROLLBACK_UNSUPPORTED
-    assert calls == [("apply_ha.py", ("--help",))]
+    assert fake.calls == [("--help",)]
 
 
 def test_rollback_ok_and_failed(settings, monkeypatch):
-    def resp(rc):
-        return lambda n, a: cp(0, "--rollback-last") if a == ("--help",) else cp(rc, "", "x")
-
-    fake, _ = script_runner(resp(0))
-    monkeypatch.setattr(run, "run_script", fake)
+    install(monkeypatch, rollback_last=cp(0, "Rolling back"))
     assert run.rollback_last() == run.ROLLBACK_OK
-    fake, _ = script_runner(resp(1))
-    monkeypatch.setattr(run, "run_script", fake)
+    install(monkeypatch, rollback_last=cp(1, "No backups/last_run.json"))
     assert run.rollback_last() == run.ROLLBACK_FAILED
 
 
 def test_rollback_exception_is_tolerated(settings, monkeypatch):
-    def boom(*a):
-        raise subprocess.TimeoutExpired("x", 1)
-
-    monkeypatch.setattr(run, "run_script", boom)
+    install(monkeypatch, rollback_last=subprocess.TimeoutExpired("x", 1))
     assert run.rollback_last() == run.ROLLBACK_FAILED
+
+
+# ---- unmanaged -------------------------------------------------------------
+def test_parse_unmanaged_count_line():
+    out = ("Unmanaged in HA (no file in desired/): 3\n  automation/a\n"
+           "UNMANAGED_COUNT=3 (dashboards=1, automations=2, scripts=0)\n")
+    assert run.parse_unmanaged(out) == 3
+    assert run.parse_unmanaged("UNMANAGED_COUNT=0 (x=0)") == 0
+
+
+def test_parse_unmanaged_count_wins_over_legacy():
+    assert run.parse_unmanaged("UNMANAGED: 9\nUNMANAGED_COUNT=2 (x=2)\n") == 2
+
+
+def test_report_unmanaged_uses_flag(settings, monkeypatch):
+    fake = install(monkeypatch, report_unmanaged=cp(0, "UNMANAGED_COUNT=5 (a=5)"))
+    assert run.report_unmanaged(HELP_FULL) == 5
+    assert fake.calls == [("--report-unmanaged",)]
+
+
+def test_report_unmanaged_falls_back(settings, monkeypatch):
+    fake = install(monkeypatch)
+    assert run.report_unmanaged(HELP_OLD, "UNMANAGED: 2\n") == 2
+    assert fake.calls == []
+    install(monkeypatch, report_unmanaged=cp(1, "", "err"))
+    assert run.report_unmanaged(HELP_FULL, "UNMANAGED: 4") == 4
 
 
 # ---- do_apply --------------------------------------------------------------
@@ -206,16 +243,18 @@ def apply_env(settings, rest, monkeypatch):
     return settings
 
 
-def test_apply_success_writes_sha_and_notifies(apply_env, rest, monkeypatch):
+PROCESSED = "Applying: x\nProcessed 2 change(s).\n"
+
+
+def test_apply_success_reports_unmanaged_and_notifies(apply_env, rest, monkeypatch):
     apply_env.notify_service = "notify.mobile_app_x"
-    fake, calls = script_runner(lambda n, a: cp(0, "UNMANAGED: 2\nok") if a[0] != "--verify"
-                                else cp(0, "verified"))
-    monkeypatch.setattr(run, "run_script", fake)
+    fake = install(monkeypatch, report_unmanaged=cp(0, "UNMANAGED_COUNT=2 (a=2)"))
+    fake.responses = {"all": cp(0, PROCESSED), **fake.responses}
     run.do_apply()
     assert apply_env.sha_file.read_text() == "abcdef1234567"
-    assert calls[0] == ("apply_ha.py", ("--all",))
-    assert calls[1] == ("apply_ha.py", ("--verify",))
-    assert "Toegepast OK - abcdef1" in statuses(rest)[-1]
+    assert fake.calls[1] == ("--all", "--rollback-on-mismatch")
+    assert fake.calls[-2:] == [("--verify",), ("--report-unmanaged",)]
+    assert "Toegepast OK - abcdef1, 2 unmanaged" in statuses(rest)[-1]
     notif = [b for p, b in rest if p == "/services/notify/mobile_app_x"]
     assert len(notif) == 1
     assert "abcdef1" in notif[0]["message"] and "2 unmanaged" in notif[0]["message"]
@@ -224,64 +263,100 @@ def test_apply_success_writes_sha_and_notifies(apply_env, rest, monkeypatch):
 def test_apply_changed_since(apply_env, monkeypatch):
     apply_env.scope = "changed"
     apply_env.sha_file.write_text("old123")
-    fake, calls = script_runner(lambda n, a: cp(0, ""))
-    monkeypatch.setattr(run, "run_script", fake)
+    fake = install(monkeypatch)
     run.do_apply()
-    assert calls[0][1] == ("--changed-since", "old123")
+    assert fake.calls[1] == ("--changed-since", "old123", "--rollback-on-mismatch")
+
+
+def test_old_script_gets_no_new_flags(apply_env, monkeypatch):
+    fake = install(monkeypatch, help_text=HELP_OLD)
+    run.do_apply()
+    assert "--rollback-on-mismatch" not in fake.flags()
+    assert "--report-unmanaged" not in fake.flags()
+    assert apply_env.sha_file.exists()
 
 
 def test_no_notify_when_disabled(apply_env, rest, monkeypatch):
-    fake, _ = script_runner(lambda n, a: cp(0, ""))
-    monkeypatch.setattr(run, "run_script", fake)
+    install(monkeypatch)
     run.do_apply()
     assert not [p for p, _ in rest if p.startswith("/services/notify")]
 
 
-def test_verify_failure_rolls_back_and_keeps_sha(apply_env, rest, monkeypatch):
+def test_script_rolled_back_itself(apply_env, rest, monkeypatch):
+    apply_env.scope = "all"
     apply_env.sha_file.write_text("old123")
-
-    def resp(n, a):
-        if a == ("--verify",):
-            return cp(1, "mismatch")
-        if a == ("--help",):
-            return cp(0, "--rollback-last")
-        return cp(0, "")
-
-    fake, calls = script_runner(resp)
-    monkeypatch.setattr(run, "run_script", fake)
+    fake = install(monkeypatch, all=cp(1, PROCESSED + "Verify failed after apply: "
+                                       "rolling back this run.\nRollback done (0 failure(s)).\n"))
     run.do_apply()
-    assert ("apply_ha.py", ("--rollback-last",)) in calls
+    assert "--rollback-last" not in fake.flags()  # no double rollback
     assert apply_env.sha_file.read_text() == "old123"
     assert "rollback uitgevoerd" in statuses(rest)[-1]
-    assert "FOUT" in statuses(rest)[-1]
 
 
-def test_apply_failure_without_rollback_support(apply_env, rest, monkeypatch):
-    def resp(n, a):
-        if a == ("--help",):
-            return cp(0, "usage")
-        return cp(1, "boom: bad yaml")
-
-    fake, calls = script_runner(resp)
-    monkeypatch.setattr(run, "run_script", fake)
+def test_script_rollback_with_failures(apply_env, rest, monkeypatch):
+    install(monkeypatch, all=cp(1, "Rollback done (2 failure(s))."))
     run.do_apply()
+    assert "rollback MISLUKT" in statuses(rest)[-1]
+
+
+def test_apply_crash_midway_never_uses_stale_run_log(apply_env, rest, monkeypatch):
+    fake = install(monkeypatch, all=cp(1, "Applying: x\nTraceback\nboom: bad yaml"))
+    run.do_apply()
+    assert "--rollback-last" not in fake.flags()
     assert not apply_env.sha_file.exists()
-    assert "rollback niet beschikbaar" in statuses(rest)[-1]
+    assert "rollback overgeslagen" in statuses(rest)[-1]
     assert "boom: bad yaml" in statuses(rest)[-1]
 
 
-def test_apply_script_timeout_is_rollback_eligible(apply_env, rest, monkeypatch):
-    def resp(n, a):
-        if a == ("--help",):
-            return cp(0, "--rollback-last")
-        if a == ("--rollback-last",):
-            return cp(0)
-        raise subprocess.TimeoutExpired("apply", 1)
-
-    fake, _ = script_runner(resp)
-    monkeypatch.setattr(run, "run_script", fake)
+def test_apply_failure_after_processing_uses_rollback_last(apply_env, rest, monkeypatch):
+    fake = install(monkeypatch, all=cp(1, PROCESSED + "error"))
     run.do_apply()
+    assert ("--rollback-last",) in fake.calls
     assert "rollback uitgevoerd" in statuses(rest)[-1]
+
+
+def test_verify_failure_new_script_does_not_rollback(apply_env, rest, monkeypatch):
+    apply_env.scope = "all"
+    apply_env.sha_file.write_text("old123")
+    fake = install(monkeypatch, all=cp(0, PROCESSED), verify=cp(1, "MISMATCH: a/b"))
+    run.do_apply()
+    assert "--rollback-last" not in fake.flags()
+    assert apply_env.sha_file.read_text() == "old123"
+    assert "FOUT" in statuses(rest)[-1] and "verify" in statuses(rest)[-1]
+
+
+def test_verify_failure_old_script_rolls_back_last(apply_env, rest, monkeypatch):
+    apply_env.scope = "all"
+    apply_env.sha_file.write_text("old123")
+    fake = install(monkeypatch, help_text=HELP_OLD + " [--rollback-last]",
+                   all=cp(0, PROCESSED), verify=cp(1, "MISMATCH"))
+    run.do_apply()
+    assert ("--rollback-last",) in fake.calls
+    assert apply_env.sha_file.read_text() == "old123"
+    assert "rollback uitgevoerd" in statuses(rest)[-1]
+
+
+def test_verify_failure_old_script_without_changes_skips_rollback(apply_env, rest, monkeypatch):
+    fake = install(monkeypatch, help_text=HELP_OLD + " [--rollback-last]",
+                   all=cp(0, "No dashboard/automation/script changes."),
+                   verify=cp(1, "MISMATCH"))
+    run.do_apply()
+    assert "--rollback-last" not in fake.flags()
+
+
+def test_apply_failure_without_rollback_support(apply_env, rest, monkeypatch):
+    install(monkeypatch, help_text=HELP_OLD, all=cp(1, PROCESSED + "boom"))
+    run.do_apply()
+    assert not apply_env.sha_file.exists()
+    assert "rollback niet beschikbaar" in statuses(rest)[-1]
+
+
+def test_apply_script_timeout(apply_env, rest, monkeypatch):
+    fake = install(monkeypatch, all=subprocess.TimeoutExpired("apply", 1))
+    run.do_apply()
+    assert "--rollback-last" not in fake.flags()
+    assert not apply_env.sha_file.exists()
+    assert "FOUT (apply)" in statuses(rest)[-1]
 
 
 def test_git_failure_before_apply_does_not_rollback(apply_env, rest, monkeypatch):
@@ -289,20 +364,18 @@ def test_git_failure_before_apply_does_not_rollback(apply_env, rest, monkeypatch
         raise RuntimeError("git fetch failed")
 
     monkeypatch.setattr(run, "clean_main", bad)
-    fake, calls = script_runner(lambda n, a: cp(0))
-    monkeypatch.setattr(run, "run_script", fake)
+    fake = install(monkeypatch)
     run.do_apply()
-    assert calls == []
+    assert fake.calls == []
     assert "FOUT (apply)" in statuses(rest)[-1]
 
 
 def test_apply_prunes_in_finally(apply_env, monkeypatch):
     pruned = []
     monkeypatch.setattr(run, "prune_backups", lambda *a: pruned.append(1))
-    monkeypatch.setattr(run, "run_script", lambda *a: cp(1, "x"))
+    install(monkeypatch, all=cp(1, "x"))
     run.do_apply()
     assert pruned
-
 
 # ---- exports ---------------------------------------------------------------
 def test_export_main_pushes_and_records_sha(apply_env, rest, monkeypatch):
